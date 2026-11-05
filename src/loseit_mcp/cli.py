@@ -23,8 +23,9 @@ from pathlib import Path
 from typing import Any
 
 from .config import ConfigError, Settings, load_settings
-from .sealed import UrlSealer
+from .sealed import MIN_SECRET_LENGTH, UrlSealer
 from .service import LoseItService
+from .sessionstore import HttpSessionStore
 from .throttle import (
     CREDENTIAL_LIMIT,
     ENROLL_LIMIT,
@@ -349,6 +350,34 @@ def _transport_security() -> Any:
     )
 
 
+def _build_session_store() -> HttpSessionStore | None:
+    """Build the durable session store when one is configured.
+
+    Both variables come together or not at all, and a store is useless without
+    a pinned ``LOSEIT_CACHE_SECRET``: entries are keyed and sealed with it, so
+    a per-process random secret would write blobs nothing can ever read back.
+    These are refused at startup rather than degraded silently, because the
+    whole point of the store is to stop a failure mode that is otherwise
+    invisible until Lose It starts refusing logins.
+    """
+    url = os.environ.get("LOSEIT_SESSION_STORE_URL")
+    secret = os.environ.get("LOSEIT_SESSION_STORE_SECRET")
+    if not url and not secret:
+        return None
+    if not (url and secret):
+        raise ConfigError(
+            "LOSEIT_SESSION_STORE_URL and LOSEIT_SESSION_STORE_SECRET must be set together."
+        )
+    cache_secret = os.environ.get("LOSEIT_CACHE_SECRET", "")
+    if len(cache_secret) < MIN_SECRET_LENGTH:
+        raise ConfigError(
+            "A session store needs LOSEIT_CACHE_SECRET pinned to a random value of "
+            f"at least {MIN_SECRET_LENGTH} characters, so cache keys survive a restart. "
+            "Generate one with: loseit-mcp gen-secret"
+        )
+    return HttpSessionStore(url, secret)
+
+
 def _run_serve(args: argparse.Namespace, settings: Settings) -> int:
     import uvicorn
 
@@ -359,6 +388,7 @@ def _run_serve(args: argparse.Namespace, settings: Settings) -> int:
 
     multi_tenant = getattr(args, "multi_tenant", False)
     sealer = _build_sealer(settings) if multi_tenant else None
+    session_store = _build_session_store() if multi_tenant else None
 
     # In multi-tenant mode credentials come from each request, so the process
     # itself needs none — and shouldn't be started with any.
@@ -376,7 +406,9 @@ def _run_serve(args: argparse.Namespace, settings: Settings) -> int:
         build_server(settings).run("stdio")
         return 0
 
-    mcp = build_server(settings, multi_tenant=multi_tenant, sealer=sealer)
+    mcp = build_server(
+        settings, multi_tenant=multi_tenant, sealer=sealer, session_store=session_store
+    )
     _add_health_route(mcp)
     if sealer is not None:
         add_enrollment_route(
@@ -395,6 +427,8 @@ def _run_serve(args: argparse.Namespace, settings: Settings) -> int:
     mode = "multi-tenant" if multi_tenant else "single-account"
     if sealer is not None:
         mode += " + credential URLs"
+    if session_store is not None:
+        mode += " + durable sessions"
 
     if args.transport == "sse":
         print(f"Serving MCP ({mode}) over SSE at http://{args.host}:{args.port}", file=sys.stderr)

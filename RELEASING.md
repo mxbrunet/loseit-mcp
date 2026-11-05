@@ -70,7 +70,8 @@ The version lives in two places, which must agree:
 
 ## Rolling back
 
-Point at the previous tag and restart. Nothing is persisted, so there is no
+Point at the previous tag and restart. The only persisted state is the sealed
+session store on Cloudflare, which older builds simply ignore, so there is no
 migration to undo — with one exception: if `LOSEIT_URL_SECRET` changed, every
 issued credential URL is already invalid and rolling back will not restore
 them.

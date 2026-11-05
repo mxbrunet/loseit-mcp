@@ -54,8 +54,15 @@ first: `ThrottleMiddleware` → `PathTokenMiddleware` → the MCP library's Star
 
 In `LOSEIT_MULTI_TENANT` mode the process holds no credentials; each request carries its
 own. `tenancy.py` resolves them from `Authorization`/`X-LoseIt-*` headers, or from a
-sealed URL token. `tokencache.py` is in-memory only, and sessions resolve with
-`persist_session=False`, so multi-tenant serving writes nothing to disk.
+sealed URL token. `tokencache.py` holds sessions in memory and sessions resolve with
+`persist_session=False`, so multi-tenant serving writes nothing to disk. When
+`LOSEIT_SESSION_STORE_URL`/`_SECRET` are set it also writes each session through to
+`sessionstore.py`, **sealed under a key derived from the account's own password**, so the
+store holds nothing it can read. This exists because Lose It rate-limits logins per source
+address and the container shares its egress address: without it every container wake cost
+a login, and on 2026-11-05 that got the address refused (HTTP 429) for hours. A store needs
+`LOSEIT_CACHE_SECRET` pinned, since keys and seals derive from it; the app refuses to start
+otherwise. Store failures are logged and treated as misses, never as request failures.
 
 ### Credential URLs
 
@@ -105,6 +112,12 @@ are not obvious from reading any single file:
 - **Container deploys roll out gradually** — the old instance keeps serving until it
   cycles. `/healthz` reports the commit stamped via `image_vars`, which is the only
   reliable signal that a new build is live; the deploy workflow polls for it.
+- **The session store is the Worker, not the container.** `/_store/<key>` is answered by the
+  Worker from the Durable Object's storage and never reaches uvicorn. The container has no
+  private channel back to the Worker, so it calls `https://<hostname>/_store/` over the
+  public edge with `LOSEIT_STORE_SECRET` as a bearer token. Rotating `LOSEIT_CACHE_SECRET`
+  orphans every stored session (they are pruned as they expire; nothing breaks, logins just
+  happen once more).
 - Cloudflare's WAF 403s some automated user agents (`Python-urllib` among them) before
   they reach the app. Real MCP clients are unaffected.
 

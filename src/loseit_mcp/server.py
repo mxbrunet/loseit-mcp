@@ -28,7 +28,9 @@ from .errors import translate
 from .observability import account_tag, current_request_id, install_tool_logging
 from .sealed import UrlSealer
 from .service import LoseItService
+from .sessionstore import SessionStore
 from .tenancy import SessionResolver, resolve_or_raise
+from .tokencache import TokenCache
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +137,7 @@ def build_server(
     *,
     multi_tenant: bool = False,
     sealer: UrlSealer | None = None,
+    session_store: SessionStore | None = None,
 ) -> MCPServer:
     """Construct the MCP server.
 
@@ -143,12 +146,15 @@ def build_server(
     ``/u/<sealed>/`` credential URL. Each request gets its own service instance,
     so concurrent callers never share state. Otherwise a single service is
     built from ``settings`` and shared.
+
+    ``session_store`` (multi-tenant only) makes cached sessions outlive the
+    process; see :mod:`loseit_mcp.sessionstore` for why that matters.
     """
     shared: LoseItService | None = None
     resolver: SessionResolver | None = None
 
     if multi_tenant:
-        resolver = SessionResolver(settings)
+        resolver = SessionResolver(settings, TokenCache(store=session_store))
     else:
         shared = LoseItService(settings)
 

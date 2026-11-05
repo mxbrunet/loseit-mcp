@@ -533,21 +533,54 @@ Requests all route to `getByName("singleton")`. The session-token cache, the
 throttle buckets, and the per-credential limits live in process memory, so
 spreading requests over several instances would fragment all three.
 
+#### Durable sessions
+
+The container sleeps after ten idle minutes and its memory goes with it. Lose
+It's login endpoint sits behind Cloudflare and rate-limits by source address,
+and the container's egress address is shared with other Cloudflare customers —
+so paying a login on every wake got the address refused with HTTP 429 for hours
+(2026-11-05), while the 14-day tokens those logins had minted were discarded.
+
+The Worker therefore also serves a tiny key/value API at `/_store/<key>`
+(`GET`/`PUT`/`DELETE`, `Authorization: Bearer <LOSEIT_STORE_SECRET>`) backed by
+the Durable Object's own storage, and the container's token cache writes every
+session through to it. It is handled entirely in the Worker — nothing under
+`/_store/` reaches the container, and a store call never starts it. The
+container reaches it over the public hostname because it has no private channel
+back to the Worker.
+
+What is stored is sealed: AES-GCM under a key derived (HKDF-SHA256, salted with
+`LOSEIT_CACHE_SECRET`) from the account's own `email\0password`, keyed by the
+cache's HMAC of the same. Someone holding the store, or the bearer secret, has
+ciphertext and expiry times and nothing else; a request with the wrong password
+derives a different key and simply misses. A store that is down or wrong is
+logged and treated as a miss, so the worst case is the old behaviour: a login.
+
+Because keys and seals derive from `LOSEIT_CACHE_SECRET`, it must be pinned —
+the app refuses to start with a store configured and no secret, since a random
+per-process value would write blobs nothing could ever open. Rotating it orphans
+every stored session; they are pruned as they expire and the next request for
+each account logs in once more.
+
 ### Configuration
 
 `LOSEIT_MULTI_TENANT` comes from the image. The Worker's `envVars` supply the
 rest, with `LOSEIT_HOSTNAME` in `wrangler.jsonc` driving both the host allowlist
-and the public URL. Two secrets are set out of band:
+and the public URL. Four secrets are set out of band:
 
 ```console
-uv run loseit-mcp gen-secret        # for LOSEIT_URL_SECRET
+uv run loseit-mcp gen-secret        # once per secret below
 cd cloudflare
 npx wrangler secret put LOSEIT_URL_SECRET
 npx wrangler secret put LOSEIT_ENROLL_SECRET
+npx wrangler secret put LOSEIT_STORE_SECRET   # bearer for /_store/
+npx wrangler secret put LOSEIT_CACHE_SECRET   # keys and seals stored sessions
 ```
 
-Keep both somewhere durable. Rotating `LOSEIT_URL_SECRET` invalidates every
-credential URL ever issued — which is also the only way to revoke one.
+Keep them somewhere durable. Rotating `LOSEIT_URL_SECRET` invalidates every
+credential URL ever issued — which is also the only way to revoke one. The
+Worker turns the session store on only when both store secrets are present, so
+`wrangler dev` without them runs with the in-memory cache alone.
 
 > **`LOSEIT_ALLOWED_HOSTS` must match the hostname the container actually
 > receives.** It defaults to localhost-only, and a mismatch means every MCP
@@ -637,7 +670,9 @@ With a credential URL (no headers needed):
 | `LOSEIT_MCP_RATE` | `120/60` | Tool-call budget per address |
 | `LOSEIT_CREDENTIAL_RATE` | `200/60` | Tool-call budget per credential |
 | `LOSEIT_TRUSTED_PROXIES` | `1` | Proxies in front of the app, for client-IP resolution |
-| `LOSEIT_CACHE_SECRET` | random per process | Session-cache key material |
+| `LOSEIT_CACHE_SECRET` | random per process | Session-cache key material. **Must be pinned** (≥40 random chars) when a session store is configured |
+| `LOSEIT_SESSION_STORE_URL` | unset | Durable session store base URL; sessions are sealed and written through to it |
+| `LOSEIT_SESSION_STORE_SECRET` | unset | Bearer token for the store. Set together with the URL |
 | `LOSEIT_ALLOWED_HOSTS` | `WEBSITE_HOSTNAME`, else localhost | Comma-separated hostnames the MCP endpoint will answer on |
 | `LOSEIT_PUBLIC_URL` | derived from `WEBSITE_HOSTNAME` | Where to send users whose URL expired; only affects that error message |
 | `PORT` | `8000` | Listen port |
