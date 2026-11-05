@@ -151,7 +151,7 @@ function json(status: number, body: unknown): Response {
  * is to hold state the container loses when it sleeps. It never starts the
  * container and never proxies to it.
  */
-async function handleStore(request: Request, env: Env, url: URL): Promise<Response> {
+async function handleStore(request: Request, env: Cloudflare.Env, url: URL): Promise<Response> {
   if (!env.LOSEIT_STORE_SECRET) {
     return json(404, { error: "session store not configured" });
   }
@@ -205,7 +205,7 @@ async function handleStore(request: Request, env: Env, url: URL): Promise<Respon
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Cloudflare.Env): Promise<Response> {
     const url = new URL(request.url);
 
     if (url.pathname.startsWith(STORE_PREFIX)) {
@@ -242,4 +242,4 @@ export default {
     // and body are prototype getters, not own enumerable properties.
     return container.fetch(new Request(request, { headers }));
   },
-} satisfies ExportedHandler<Env>;
+} satisfies ExportedHandler<Cloudflare.Env>;
