@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "loseit-mcp"
-version = "0.6.6"
+version = "0.6.7"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },

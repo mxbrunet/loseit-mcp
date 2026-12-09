@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 
-__version__ = "0.6.6"
+__version__ = "0.6.7"
 
 
 def build_info() -> dict[str, str]:
