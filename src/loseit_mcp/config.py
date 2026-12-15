@@ -30,8 +30,8 @@ DEFAULT_SESSION_FILE = CONFIG_DIR / "session.json"
 
 # Tied to the current Lose It! web build. Override if they ship a new one and
 # the RPCs start failing.
-DEFAULT_STRONG_NAME = "BDFD32A66CD2BF40AC1B4ADE48903AFB"
-DEFAULT_POLICY_HASH = "9B38D75D148A258D97147A277BA8B18E"
+DEFAULT_STRONG_NAME = "6DB349C63BCEB1B3F4022C5B33AD8124"
+DEFAULT_POLICY_HASH = "85E74E256B7A7E6C64988015A9182ADA"
 DEFAULT_BASE_URL = "https://d3hsih69yn4d89.cloudfront.net/web/"
 
 LOGIN_URL = "https://api.loseit.com/account/login"
