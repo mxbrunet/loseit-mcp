@@ -5,15 +5,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 An MCP server and CLI for logging food to Lose It!. Lose It publishes no public API,
-so this drives the private GWT-RPC endpoint behind their web app. It can break whenever
-they ship a new web build — see "When Lose It ships a new build" below.
+so this imitates the iOS app and drives the private protobuf sync API behind it. It can
+break whenever Lose It changes that API — see "When Lose It changes the API" below.
+
+Until 2026-12-16 it drove the GWT-RPC endpoint behind Lose It's web app. Lose It ended web
+tracking that day and the endpoint now rejects everything; that code is gone (v0.7.0).
+Nothing about GWT strong names or policy hashes applies any more.
 
 ## Commands
 
 ```console
 uv sync                                   # install, including dev group
 uv run ruff check src tests               # lint
-uv run pytest                             # full suite (~485 tests, ~2s)
+uv run pytest                             # full suite (~540 tests, ~6s)
 uv run pytest tests/test_sealed.py        # one file
 uv run pytest -k test_name                # one test
 uv run pytest --cov=loseit_mcp --cov-report=term-missing
@@ -36,14 +40,18 @@ gives machine-readable output.
 
 The layers matter more than the file list, because behaviour is spread across them:
 
-- **`config.py`** holds `DEFAULT_STRONG_NAME` and `DEFAULT_POLICY_HASH`, which are tied
-  to whichever web build Lose It currently runs. Settings resolve CLI flags → environment
-  → `.env` → JSON config → defaults.
-- **`auth.py`** adds email/password login on top of the [`phitoduck/lose-it`](https://github.com/phitoduck/lose-it)
-  SDK, which only accepts a JWT you supply yourself. Session tokens cache to
-  `~/.config/loseit-mcp/session.json` when `persist_session` is set.
-- **`service.py`** is the domain layer — all Lose It operations, including the
-  custom-food path and the weight recording captured from the web app's weigh-in widget.
+- **`config.py`**: settings resolve CLI flags → environment → `.env` → JSON config →
+  defaults.
+- **`gateway.py`** is the HTTP layer and the place to start: its docstring names the three
+  hosts (login, sync gateway, food catalog) and the request headers the app sends.
+- **`auth.py`** logs in at `sync.loseit.com/account/login` like the iOS app (no captcha)
+  for a 14-day bearer JWT. Session tokens cache to `~/.config/loseit-mcp/session.json`
+  when `persist_session` is set.
+- **`wire.py`** is a minimal protobuf codec (no `.proto` files exist publicly).
+  **`snapshot.py`** reads the account's SQLite snapshot (all diary/weight/library reads),
+  **`records.py`** builds write bundles, **`foods.py`** decodes catalog foods and converts
+  portions.
+- **`service.py`** is the domain layer — all Lose It operations, built from the above.
 - **`server.py`** exposes the service as MCP tools; **`cli.py`** exposes the same
   operations as commands *and* wires the HTTP server together.
 
@@ -121,12 +129,22 @@ are not obvious from reading any single file:
 - Cloudflare's WAF 403s some automated user agents (`Python-urllib` among them) before
   they reach the app. Real MCP clients are unaffected.
 
-## When Lose It ships a new build
+## When Lose It changes the API
 
-RPCs start failing. Refresh `DEFAULT_STRONG_NAME` and `DEFAULT_POLICY_HASH` in
-`config.py` (or override via `LOSEIT_STRONG_NAME` / `LOSEIT_POLICY_HASH`). `errors.py`
-exists so tools explain what broke and what the operator must refresh, rather than
-surfacing a decoder traceback — keep new failure paths in that style.
+The request shapes were reverse-engineered (credits in `gateway.py`) and checked against
+this account's own app traffic. Things that bit us:
+
+- **The gateway answers HTTP 409 with an HTML page when `x-loseit-device-type` is
+  missing.** It reads like a sync conflict; it is a header. Keep `app_headers` complete.
+- Where the published notes and the app's traffic disagree, the app wins:
+  `FoodServingSize` field 2 is base servings and field 3 the amount in the entry's unit;
+  `FoodIdentifier` field 5 is the brand. Unknown nutrients are -1 in the fixed fields and
+  must be left *out* of the nutrient map (the server refuses -1 there).
+- Login is rate-limited per address after a handful of attempts (HTTP 429). When probing,
+  log in once and reuse the token.
+
+`errors.py` exists so tools explain what broke and what the operator must check, rather
+than surfacing a decoder traceback — keep new failure paths in that style.
 
 ## Releasing
 
@@ -136,10 +154,15 @@ Bump the patch on every deploy. The version lives in **two** places that must ag
 
 ## Notes that affect tool behaviour
 
-- `saturated_fat_g` is **not** recorded; the SDK's payload builder filters that ordinal
-  out, so `log_custom_food` reports it under `ignored_nutrients` rather than claiming to
-  have logged it.
+- **The catalog cannot be queried by id**, only searched. `log_food`/`describe_food` find a
+  catalog food in a process-wide cache of recent search hits, else in the account's
+  library (anything logged before). After a restart, a catalog id never logged needs a
+  fresh search; the error says so. The cache holds only public catalog data.
+- Every diary read downloads a snapshot (several MB, ~2-3 s). It is cached for 30 s,
+  **keyed by a hash of the bearer token** (the user id is an unverified JWT claim), and
+  invalidated by any write. Writes always read fresh, because the day's calorie banner is
+  re-sent as an absolute total.
+- Writes are confirmed by the server acknowledging each transaction id; an
+  unacknowledged write raises instead of being retried, to avoid double-logging.
 - Relative dates (`today`/`yesterday`) resolve in the *account's* timezone, not the host's.
-- Weight history is fetched in windows and bisected when a response is too large for the
-  SDK decoder; an unchunked year-long query silently returns "no weigh-ins".
 - Weights carry no unit over the wire — the number means whatever the account displays.

@@ -2,9 +2,10 @@
 
 An MCP server and CLI for logging food to [Lose It!](https://www.loseit.com/).
 
-> ⚠️ **Unofficial.** Lose It! publishes no public API. This talks to the private
-> GWT-RPC endpoint used by the Lose It! web app, so it can break whenever they
-> ship a new web build.
+> ⚠️ **Unofficial.** Lose It! publishes no public API. This imitates the Lose It!
+> iOS app and talks to the private sync API behind it, so it can break whenever
+> they change that API. (Versions before 0.7.0 used the web app's GWT-RPC
+> endpoint, which stopped working when Lose It ended web tracking on 2026-12-16.)
 
 ## Tools
 
@@ -41,10 +42,8 @@ config file → defaults**.
 | --- | --- | --- |
 | `LOSEIT_EMAIL` | yes\* | Lose It! account email |
 | `LOSEIT_PASSWORD` | yes\* | Lose It! account password |
-| `LOSEIT_TOKEN` | no | A `liauth` JWT, used instead of email/password |
+| `LOSEIT_TOKEN` | no | A Lose It bearer JWT, used instead of email/password |
 | `LOSEIT_HOURS_FROM_GMT` | no | UTC offset in whole hours; auto-detected |
-| `LOSEIT_STRONG_NAME` | no | GWT permutation, if Lose It ships a new build |
-| `LOSEIT_POLICY_HASH` | no | GWT policy hash, if Lose It ships a new build |
 
 \* Not required if `LOSEIT_TOKEN` is set.
 
@@ -125,28 +124,35 @@ into the URL itself, which is why there is no database and no account system.
   actually deployed without reading logs.
 - Weights carry no unit over the wire; the number is interpreted in whatever
   unit the account displays (lb or kg).
-- **`saturated_fat_g` is not recorded.** The upstream SDK's payload builder
-  filters that nutrient ordinal out, so `log_custom_food` reports it in an
-  `ignored_nutrients` field rather than claiming to have logged it. Every other
-  macro goes through.
-- Weight history is fetched in windows and bisected further when a response is
-  too large for the SDK decoder — an unchunked year-long query would otherwise
-  silently return "no weigh-ins".
+- **Food ids from `search_food` are remembered, not looked up.** Lose It's
+  catalog can be searched but not queried by id, so `log_food` finds a catalog
+  food among recent search results, or in the account's own library (anything
+  it has logged before). If the server restarted in between, search again.
+- Diary reads download the account's database snapshot (a few MB, a couple of
+  seconds), the same file the phone app syncs. Back-to-back reads share one
+  download for 30 seconds.
 - Relative dates (`today` / `yesterday`) resolve in the *account's* timezone,
   not the host's, so a server in another region doesn't log to the wrong day.
-- Fractional portions of database foods can display a misleading unit (half a
-  banana rendering as "1/4 Each") because the server's canonical serving count
-  differs from the food's native unit. Calories stay correct, but `log-custom`
-  is the more predictable route for odd portions.
+- Portions convert between any weights or any volumes. Crossing between the two,
+  or using a count unit like "slice", needs the food to list such a serving;
+  otherwise the request is refused with the units that would work.
 
 ## Architecture
 
-The GWT-RPC wire format is handled by the
-[`phitoduck/lose-it`](https://github.com/phitoduck/lose-it) SDK. This project
-adds email/password authentication (the SDK expects you to supply a JWT
-yourself, and its browser-cookie import does not support Windows), the
-custom-food logging path, weight recording via `saveRecordedWeight` (captured
-from the web app's weigh-in widget), and the MCP server and CLI layers.
+Three hosts, all spoken to the way the iOS app does:
+
+- `sync.loseit.com/account/login` exchanges email and password for a 14-day
+  bearer token.
+- `gateway.loseit.com` serves the account as a SQLite snapshot (reads) and
+  accepts protobuf "transaction bundles" (writes).
+- `food-search.prod.fitnowinc.com` searches the public food catalog.
+
+The request shapes were worked out by
+[fxrouleau/loseit-mcp](https://github.com/fxrouleau/loseit-mcp),
+[the-mace/loseit-mcp-local](https://github.com/the-mace/loseit-mcp-local) and
+[silvercj/ha-loseit](https://github.com/silvercj/ha-loseit) (all MIT). This is an
+independent implementation, checked against the app's own traffic. See
+`src/loseit_mcp/gateway.py`.
 
 ## License
 
@@ -163,6 +169,4 @@ Two things a license cannot do, stated plainly:
   Inc. This project is unofficial and unaffiliated; the license grants no rights
   in their marks.
 - **Dependencies keep their own terms.** They are all permissive (MIT, BSD-3,
-  Apache-2.0), but the `lose-it` SDK is MIT and asks that its copyright notice
-  be preserved. Anyone vendoring this code should either keep that notice or
-  replace the dependency.
+  Apache-2.0).

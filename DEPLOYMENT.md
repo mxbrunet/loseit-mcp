@@ -266,7 +266,7 @@ docker build \
 
 ### Session caching (both options)
 
-The server exchanges credentials for a `liauth` JWT once, then reuses it from
+The server exchanges credentials for a bearer JWT once, then reuses it from
 memory. The JWT lasts 14 days, so a returning client costs no login at all —
 measured against the running container, a cached call is ~10x faster than the
 first (0.1s vs 1.0s). **You never re-enroll on that cycle**: when the JWT
@@ -288,7 +288,7 @@ which then fails. Verified against the running container.
 | Value | Where | Lifetime |
 | --- | --- | --- |
 | HMAC of email+password | Process memory | Until eviction/restart |
-| `liauth` JWT | Process memory | The JWT's own `exp` (~2 weeks) |
+| Bearer JWT | Process memory | The JWT's own `exp` (~2 weeks) |
 | Credentials | **Nowhere** — only inside issued URLs | — |
 
 The session cache is bounded (default 1000 entries) so a hostile caller cannot
@@ -333,7 +333,7 @@ The image:
   killed)
 
 Dependency resolution is layered ahead of the source copy, so editing code
-skips the expensive step (cloning the git-sourced SDK and building wheels).
+skips the expensive step (resolving and building wheels).
 Measured: **3.3s** for a source-only rebuild versus 22.8s from cold.
 
 ## Azure App Service
@@ -677,8 +677,6 @@ With a credential URL (no headers needed):
 | `LOSEIT_PUBLIC_URL` | derived from `WEBSITE_HOSTNAME` | Where to send users whose URL expired; only affects that error message |
 | `PORT` | `8000` | Listen port |
 | `LOSEIT_HOURS_FROM_GMT` | auto-detected | Default account UTC offset |
-| `LOSEIT_STRONG_NAME` | current build | GWT permutation, if Lose It redeploys |
-| `LOSEIT_POLICY_HASH` | current build | GWT policy hash, if Lose It redeploys |
 
 ## Per-user timezones
 

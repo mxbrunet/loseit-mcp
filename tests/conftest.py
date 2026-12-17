@@ -67,18 +67,3 @@ def settings(tmp_path: Path) -> Settings:
 def anyio_backend() -> str:
     """Run async tests on asyncio only; trio adds no coverage here."""
     return "asyncio"
-
-
-class FakeHttpClient:
-    """Stands in for lose_it's HttpClient, recording payloads it is given."""
-
-    def __init__(self, responses: list[str] | None = None, config: Any = None):
-        self.responses = list(responses or [])
-        self.payloads: list[str] = []
-        self.config = config
-
-    def post_rpc(self, payload: str) -> str:
-        self.payloads.append(payload)
-        if not self.responses:
-            raise AssertionError("FakeHttpClient ran out of canned responses")
-        return self.responses.pop(0)

@@ -10,7 +10,7 @@ Credentials and settings resolve in priority order (highest first):
 
 Only the credential needs to come from one of these; everything else has a
 sensible default. Supply either ``email`` + ``password`` (the server logs in
-for you) or a pre-obtained ``token`` (the ``liauth`` JWT).
+for you) or a pre-obtained ``token`` (the bearer JWT from the mobile login).
 """
 
 from __future__ import annotations
@@ -27,14 +27,6 @@ from dotenv import load_dotenv
 CONFIG_DIR = Path.home() / ".config" / "loseit-mcp"
 DEFAULT_CONFIG_FILE = CONFIG_DIR / "config.json"
 DEFAULT_SESSION_FILE = CONFIG_DIR / "session.json"
-
-# Tied to the current Lose It! web build. Override if they ship a new one and
-# the RPCs start failing.
-DEFAULT_STRONG_NAME = "6DB349C63BCEB1B3F4022C5B33AD8124"
-DEFAULT_POLICY_HASH = "85E74E256B7A7E6C64988015A9182ADA"
-DEFAULT_BASE_URL = "https://d3hsih69yn4d89.cloudfront.net/web/"
-
-LOGIN_URL = "https://api.loseit.com/account/login"
 
 
 class ConfigError(RuntimeError):
@@ -59,9 +51,6 @@ class Settings:
     user_name: str | None = None
     hours_from_gmt: int | None = None
 
-    strong_name: str = DEFAULT_STRONG_NAME
-    policy_hash: str = DEFAULT_POLICY_HASH
-    base_url: str = DEFAULT_BASE_URL
 
     session_file: Path = DEFAULT_SESSION_FILE
 
@@ -103,8 +92,6 @@ class Settings:
             "user_id": self.user_id,
             "user_name": self.user_name,
             "hours_from_gmt": self.hours_from_gmt,
-            "strong_name": self.strong_name,
-            "base_url": self.base_url,
             "session_file": str(self.session_file),
         }
 
@@ -129,9 +116,6 @@ def _from_env() -> dict[str, Any]:
         "user_id": os.environ.get("LOSEIT_USER_ID"),
         "user_name": os.environ.get("LOSEIT_USER_NAME"),
         "hours_from_gmt": os.environ.get("LOSEIT_HOURS_FROM_GMT"),
-        "strong_name": os.environ.get("LOSEIT_STRONG_NAME"),
-        "policy_hash": os.environ.get("LOSEIT_POLICY_HASH"),
-        "base_url": os.environ.get("LOSEIT_BASE_URL"),
         "session_file": os.environ.get("LOSEIT_SESSION_PATH"),
     }
     return {k: v for k, v in raw.items() if v not in (None, "")}

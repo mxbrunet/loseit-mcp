@@ -10,9 +10,9 @@ import json
 from typing import Any
 
 import pytest
-from lose_it.core._http import LoseItError
 
 from loseit_mcp.config import Settings
+from loseit_mcp.gateway import LoseItError
 from loseit_mcp.server import build_server
 from loseit_mcp.service import LoseItService
 
@@ -41,10 +41,11 @@ def healthy(monkeypatch: pytest.MonkeyPatch) -> None:
             "hours_from_gmt": -7,
         },
     )
+    monkeypatch.setattr(LoseItService, "check_sync", lambda self: None)
     monkeypatch.setattr(
         LoseItService,
         "search_food",
-        lambda self, q, limit=1, detail=True: [{"name": "Water"}],
+        lambda self, q, limit=1: [{"name": "Water"}],
     )
 
 
@@ -109,16 +110,39 @@ class TestDegradedServer:
             lambda self: {"user_name": "Tester", "email": "u@example.com", "hours_from_gmt": -7},
         )
 
-        def boom(self: Any, query: str, limit: int = 1, detail: bool = True) -> Any:
-            raise LoseItError("Unexpected response: <html>")
+        def boom(self: Any) -> Any:
+            raise LoseItError("transaction bundle: HTTP 409", status=409)
 
-        monkeypatch.setattr(LoseItService, "search_food", boom)
+        monkeypatch.setattr(LoseItService, "check_sync", boom)
+        monkeypatch.setattr(LoseItService, "search_food", lambda self, q, limit=1: [])
 
         status = await _status(build_server(settings))
         assert status["ok"] is False
         assert status["authenticated"] is True, "credentials resolved; Lose It did not"
         assert status["loseit_reachable"] is False
-        assert "new version of their web app" in status["loseit_error"]
+        assert "mobile API" in status["loseit_error"]
+        assert status["food_search_reachable"] is True, "the probes fail independently"
+
+    @pytest.mark.anyio
+    async def test_a_food_search_outage_does_not_fail_the_account(
+        self, settings: Settings, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            LoseItService,
+            "whoami",
+            lambda self: {"user_name": "Tester", "email": "u@example.com", "hours_from_gmt": -7},
+        )
+        monkeypatch.setattr(LoseItService, "check_sync", lambda self: None)
+
+        def boom(self: Any, query: str, limit: int = 1) -> Any:
+            raise LoseItError("food search: HTTP 503", status=503)
+
+        monkeypatch.setattr(LoseItService, "search_food", boom)
+
+        status = await _status(build_server(settings))
+        assert status["ok"] is True
+        assert status["food_search_reachable"] is False
+        assert "food_search_error" in status
 
     @pytest.mark.anyio
     async def test_auth_failure_is_reported_not_raised(

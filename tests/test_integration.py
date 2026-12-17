@@ -9,16 +9,15 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from lose_it.core._http import LoseItError
 from starlette.testclient import TestClient
 
 from loseit_mcp.config import Settings
 from loseit_mcp.enroll import add_enrollment_route
 from loseit_mcp.errors import LoseItMcpError, translate
+from loseit_mcp.gateway import LoseItAuthError, LoseItError
 from loseit_mcp.sealed import UrlSealer
 from loseit_mcp.server import build_server
 from loseit_mcp.webapp import PathTokenMiddleware
-from loseit_mcp.weight import WeightHistoryError
 
 EXPECTED_TOOLS = {
     "search_food",
@@ -59,9 +58,9 @@ class TestToolSurface:
         assert {"servings", "serving_amount", "serving_unit"} <= set(props)
 
     @pytest.mark.anyio
-    async def test_custom_food_flags_the_unsupported_nutrient(self, settings: Settings) -> None:
+    async def test_custom_food_says_it_can_be_logged_again(self, settings: Settings) -> None:
         tools = {t.name: t for t in await build_server(settings).list_tools()}
-        assert "saturated_fat_g" in tools["log_custom_food"].description
+        assert "library" in tools["log_custom_food"].description
 
 
 class TestErrorTranslation:
@@ -69,20 +68,35 @@ class TestErrorTranslation:
     decoder traceback."""
 
     def test_protocol_break_is_explained(self) -> None:
-        translated = translate(LoseItError("Unexpected response: <html>"))
+        translated = translate(LoseItError("transaction bundle: HTTP 409", status=409))
         assert isinstance(translated, LoseItMcpError)
         text = str(translated)
-        assert "new version of their web app" in text
-        assert "LOSEIT_STRONG_NAME" in text
+        assert "mobile API" in text
+        assert "gateway.py" in text
         assert "retrying now will not help" in text
 
-    def test_weight_history_decode_failure_is_explained(self) -> None:
-        translated = translate(WeightHistoryError("response too large to decode"))
+    def test_a_snapshot_that_is_not_sqlite_is_explained(self) -> None:
+        translated = translate(LoseItError("database snapshot: response was not a SQLite file"))
+        assert "compatibility" in str(translated)
+
+    def test_a_protobuf_decode_failure_is_explained(self) -> None:
+        from loseit_mcp.wire import WireError
+
+        translated = translate(WireError("truncated varint"))
         assert isinstance(translated, LoseItMcpError)
         assert "compatibility" in str(translated)
 
+    def test_rate_limiting_says_to_wait(self) -> None:
+        translated = translate(LoseItError("food search: HTTP 429", status=429))
+        assert "wait several minutes" in str(translated)
+
+    def test_a_server_fault_is_not_called_a_protocol_change(self) -> None:
+        text = str(translate(LoseItError("transaction bundle: HTTP 500", status=500)))
+        assert "refused it" in text
+        assert "compatibility" not in text
+
     def test_auth_failure_tells_the_user_to_check_credentials(self) -> None:
-        translated = translate(LoseItError("GWT error: UserAuthenticationFailedException/1"))
+        translated = translate(LoseItAuthError("snapshot: HTTP 401", status=401))
         assert isinstance(translated, LoseItMcpError)
         assert "check the email and password" in str(translated)
 
@@ -116,7 +130,7 @@ class TestToolErrorSurfacing:
         server = build_server(settings)
 
         def explode(*_a: Any, **_k: Any) -> Any:
-            raise LoseItError("Unexpected response: <html>")
+            raise LoseItError("food search: HTTP 409", status=409)
 
         from loseit_mcp.service import LoseItService
 
@@ -124,7 +138,7 @@ class TestToolErrorSurfacing:
 
         with pytest.raises(ToolError) as caught:
             await server.call_tool("search_food", {"query": "apple"})
-        assert "new version of their web app" in str(caught.value)
+        assert "mobile API" in str(caught.value)
 
     @pytest.mark.anyio
     async def test_invalid_portion_reaches_the_caller(self, settings: Settings) -> None:

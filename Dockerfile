@@ -8,14 +8,6 @@ FROM python:3.12-slim AS builder
 # Pinned so a new uv release can't silently invalidate this layer.
 COPY --from=ghcr.io/astral-sh/uv:0.5.11 /uv /usr/local/bin/uv
 
-# `lose-it` is a git dependency, so the resolver needs a git client. This stays
-# in the builder stage only — the runtime image ships no build tooling. The
-# cache mounts keep package lists out of the layer and make rebuilds cheap.
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
-    apt-get update \
-    && apt-get install -y --no-install-recommends git
-
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
     UV_PYTHON_DOWNLOADS=never
@@ -23,8 +15,8 @@ ENV UV_COMPILE_BYTECODE=1 \
 WORKDIR /app
 
 # Dependency layer first, and *only* the files that affect resolution. Editing
-# source or docs leaves this layer cached, so the expensive step — cloning the
-# git-sourced SDK and building wheels — is skipped on almost every rebuild.
+# source or docs leaves this layer cached, so the expensive step — resolving
+# and building wheels — is skipped on almost every rebuild.
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-install-project --no-dev

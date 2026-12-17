@@ -1,6 +1,6 @@
 [project]
 name = "loseit-mcp"
-version = "0.6.8"
+version = "0.7.0"
 description = "MCP server for logging food to Lose It!"
 readme = "README.md"
 license = "0BSD"
@@ -12,7 +12,6 @@ classifiers = [
     "Topic :: Utilities",
 ]
 dependencies = [
-    "lose-it",
     "mcp>=1.2.0",
     "httpx>=0.28.1",
     "python-dotenv>=1.0.1",
@@ -28,9 +27,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/loseit_mcp"]
-
-[tool.uv.sources]
-lose-it = { git = "https://github.com/phitoduck/lose-it" }
 
 [dependency-groups]
 dev = [

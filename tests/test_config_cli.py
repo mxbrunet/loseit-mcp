@@ -130,8 +130,8 @@ class TestPrinting:
             {
                 "dry_run": False,
                 "food": {"name": "Arugula"},
-                "portion_size": 1,
-                "measure_unit": "cup",
+                "amount": 1,
+                "unit": "Cup",
                 "meal": "lunch",
                 "date": "2026-07-28",
                 "calories": None,
@@ -146,8 +146,8 @@ class TestPrinting:
             {
                 "dry_run": True,
                 "food": {"name": "Banana"},
-                "portion_size": 1,
-                "measure_unit": "each",
+                "amount": 1,
+                "unit": "Each",
                 "meal": "breakfast",
                 "date": "2026-07-28",
                 "calories": 105.0,

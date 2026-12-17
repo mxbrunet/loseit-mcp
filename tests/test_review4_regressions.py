@@ -220,17 +220,14 @@ class TestWeightHistorySpanCap:
         svc = self._service()
         end = date(2026, 7, 29)
         start = end - timedelta(days=MAX_HISTORY_SPAN_DAYS - 1)
-        calls: list[tuple[date, date]] = []
-        svc._client = type("C", (), {"http": None})()
-        import loseit_mcp.service as service_module
+        from loseit_mcp.snapshot import Snapshot
+        from tests.fakes import make_snapshot
 
-        original = service_module._get_weight_history
-        service_module._get_weight_history = lambda http, s, e: (calls.append((s, e)) or [])
-        try:
-            result = svc.get_weight_history(start=start.isoformat(), end=end.isoformat())
-        finally:
-            service_module._get_weight_history = original
-        assert calls == [(start, end)]
+        reads: list[bool] = []
+        svc._snapshot = lambda **_kw: (reads.append(True), Snapshot(make_snapshot()))[1]
+        result = svc.get_weight_history(start=start.isoformat(), end=end.isoformat())
+        assert reads == [True]
+        assert (result["start"], result["end"]) == (start.isoformat(), end.isoformat())
         assert result["count"] == 0
 
 

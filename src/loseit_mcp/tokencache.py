@@ -1,7 +1,7 @@
 """Multi-tenant token cache for the hosted (HTTP) deployment.
 
 In the hosted model each request carries the caller's Lose It! credentials, and
-we hold the resulting ``liauth`` JWT so we don't re-authenticate on every call.
+we hold the resulting bearer JWT so we don't re-authenticate on every call.
 
 **The cache key must depend on the password, not just the email.** Keying on
 email alone would let anyone who knows an address reuse the real user's cached

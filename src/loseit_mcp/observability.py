@@ -65,7 +65,6 @@ _EXPECTED_ERRORS = frozenset(
         "CredentialsError",
         "SealError",
         "PortionError",
-        "WeightHistoryError",
     }
 )
 
@@ -98,9 +97,8 @@ def _is_expected(exc: BaseException) -> bool:
     ordinary programming bugs were being filed as anticipated and losing their
     stack, which is the exact inverse of the intent.
     """
-    from lose_it.core._http import LoseItAuthError, LoseItError
-
     from .errors import LoseItMcpError
+    from .gateway import LoseItAuthError, LoseItError
     from .sealed import SealError
     from .tenancy import CredentialsError
 

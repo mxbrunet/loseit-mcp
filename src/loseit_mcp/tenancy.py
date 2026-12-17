@@ -135,7 +135,7 @@ class SessionResolver:
     def resolve(self, creds: Credentials) -> LoseItService:
         session = self._cache.get(creds.email, creds.password)
         if session is None:
-            session = login(creds.email, creds.password)
+            session = login(creds.email, creds.password, hours_from_gmt=self._base.hours_from_gmt)
             self._cache.put(creds.email, creds.password, session)
 
         settings = self._base.with_overrides(

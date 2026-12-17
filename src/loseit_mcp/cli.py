@@ -40,7 +40,7 @@ def _add_credential_flags(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group("credentials")
     group.add_argument("--email", help="Lose It! account email.")
     group.add_argument("--password", help="Lose It! account password.")
-    group.add_argument("--token", help="A liauth JWT, used instead of email/password.")
+    group.add_argument("--token", help="A Lose It bearer JWT, used instead of email/password.")
     group.add_argument("--config", type=Path, help="Path to a JSON config file.")
     group.add_argument("--env-file", type=Path, help="Path to a .env file.")
     group.add_argument(
@@ -223,7 +223,13 @@ def _print_search(results: list[dict[str, Any]]) -> None:
         return
     for r in results:
         brand = f"  [{r['brand']}]" if r.get("brand") else ""
-        print(f"{r.get('food_id')}  {r.get('name')}{brand}")
+        nutrients = r.get("nutrients_per_serving") or {}
+        serving = r.get("primary_serving") or {}
+        calories = nutrients.get("calories")
+        cal = f"{calories:>6.0f} cal" if isinstance(calories, int | float) else "     ? cal"
+        amount = serving.get("native_qty_per_serving")
+        portion = f"{amount:g} {serving.get('unit') or ''}".strip() if amount else ""
+        print(f"{r.get('food_id')}  {cal}  {portion:<14} {r.get('name')}{brand}")
 
 
 def _print_diary(day: dict[str, Any]) -> None:
@@ -258,11 +264,16 @@ def _print_logged(result: dict[str, Any]) -> None:
     # condiments); the write has already happened by now, so never crash here.
     calories = result.get("calories")
     suffix = f" ({calories:.0f} cal)" if isinstance(calories, int | float) else ""
+    amount = result.get("amount")
+    portion = f"{amount:g} {result.get('unit') or ''}".strip() if isinstance(amount, int | float) else ""
     print(
-        f"{prefix}: {food.get('name')} — {result.get('portion_size')} "
-        f"{result.get('measure_unit')} to {result.get('meal')} on {result.get('date')}"
-        f"{suffix}"
+        f"{prefix}: {food.get('name')} — {portion} to {result.get('meal')} "
+        f"on {result.get('date')}{suffix}"
     )
+    if result.get("unit_interpreted_as"):
+        print(f"  oz read as {result['unit_interpreted_as']}")
+    if result.get("entry_id"):
+        print(f"  entry_id {result['entry_id']}")
 
 
 # ── Dispatch ────────────────────────────────────────────────────────────
@@ -530,9 +541,7 @@ def _run_command(args: argparse.Namespace, settings: Settings) -> int:
             _print_json(svc.whoami())
 
         elif args.command == "search":
-            # No detail: this command prints id/name/brand only, so enriching
-            # would pay one RPC per hit for data nothing here displays.
-            results = svc.search_food(args.query, limit=args.limit, detail=False)
+            results = svc.search_food(args.query, limit=args.limit)
             _print_json(results) if as_json else _print_search(results)
 
         elif args.command == "describe":
@@ -612,7 +621,7 @@ def _run_command(args: argparse.Namespace, settings: Settings) -> int:
             if as_json:
                 _print_json(result)
             else:
-                entry = result.get("entry") or {}
+                entry = result.get("deleted") or {}
                 print(f"Deleted: {entry.get('food_name')} ({entry.get('meal')})")
 
     return 0

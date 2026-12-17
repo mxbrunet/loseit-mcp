@@ -1,8 +1,8 @@
 """User-facing error translation.
 
-This server depends on a private, reverse-engineered API. When Lose It changes
-it, the failure surfaces deep inside a wire-format decoder as something like a
-``//EX`` envelope or an unexpected token — accurate, but useless to whoever is
+This server depends on a private, reverse-engineered API: the one Lose It's
+phone apps sync through. When Lose It changes it, the failure surfaces as an
+HTTP status or a protobuf decoding error — accurate, but useless to whoever is
 holding the chat window.
 
 These helpers turn those failures into messages that say what happened, whether
@@ -11,11 +11,10 @@ the user can do anything about it, and what the operator should check.
 
 from __future__ import annotations
 
-from lose_it.core._http import LoseItAuthError, LoseItError
-
 from .config import ConfigError
+from .gateway import LoseItAuthError, LoseItError
 from .sealed import SealError
-from .weight import WeightHistoryError
+from .wire import WireError
 
 
 class LoseItMcpError(RuntimeError):
@@ -23,13 +22,20 @@ class LoseItMcpError(RuntimeError):
 
 
 _UPSTREAM_CHANGED = (
-    "Lose It's private API did not respond as expected. This usually means they "
-    "deployed a new version of their web app, which changes the protocol this "
-    "server speaks.\n\n"
+    "Lose It's private mobile API did not respond as expected. This usually means "
+    "they changed the protocol their phone apps use to sync, which this server "
+    "imitates.\n\n"
     "Nothing is wrong with your account or your food log. Tell the user this is "
-    "a server-side compatibility problem that needs the operator to refresh the "
-    "GWT build identifiers (LOSEIT_STRONG_NAME / LOSEIT_POLICY_HASH), and that "
-    "retrying now will not help.\n\n"
+    "a server-side compatibility problem for the operator to investigate (the "
+    "request headers and app version in gateway.py are the first suspects), and "
+    "that retrying now will not help.\n\n"
+    "Technical detail: {detail}"
+)
+
+_RATE_LIMITED = (
+    "Lose It is temporarily rate limiting this server.\n\n"
+    "Tell the user to wait several minutes before trying again; retrying "
+    "immediately extends the limit. Their food log is unaffected.\n\n"
     "Technical detail: {detail}"
 )
 
@@ -49,17 +55,10 @@ _UNREACHABLE = (
     "Technical detail: {detail}"
 )
 
-# Substrings that indicate the wire format no longer matches our expectations,
-# as opposed to an ordinary server-side error.
-_PROTOCOL_MARKERS = (
-    "Unexpected response",
-    "unexpected response",
-    "Could not decode",
-    "too large to decode",
-    "IncompatibleRemoteServiceException",
-    "SerializationException",
-    "policy",
-)
+# Gateway statuses meaning the request no longer matches what Lose It expects,
+# as opposed to an ordinary server-side failure. A 409 is what the gateway
+# answers when the app's identifying headers are missing or wrong.
+_PROTOCOL_STATUSES = frozenset({400, 404, 409, 410, 415})
 
 
 def translate(exc: Exception) -> Exception:
@@ -75,15 +74,15 @@ def translate(exc: Exception) -> Exception:
     if isinstance(exc, LoseItAuthError):
         return LoseItMcpError(_AUTH_FAILED.format(detail=exc))
 
-    if isinstance(exc, WeightHistoryError):
-        return LoseItMcpError(_UPSTREAM_CHANGED.format(detail=exc))
+    if isinstance(exc, WireError):
+        return LoseItMcpError(_UPSTREAM_CHANGED.format(detail=f"protobuf: {exc}"))
 
     if isinstance(exc, LoseItError):
         detail = str(exc)
-        if any(marker in detail for marker in _PROTOCOL_MARKERS):
+        if exc.status == 429:
+            return LoseItMcpError(_RATE_LIMITED.format(detail=detail))
+        if exc.status in _PROTOCOL_STATUSES or "not a SQLite file" in detail:
             return LoseItMcpError(_UPSTREAM_CHANGED.format(detail=detail))
-        if "Authentication" in detail or "authentication" in detail:
-            return LoseItMcpError(_AUTH_FAILED.format(detail=detail))
         return LoseItMcpError(
             f"Lose It returned an error for this request.\n\n"
             f"Tell the user what was attempted and that Lose It refused it.\n\n"
@@ -95,7 +94,7 @@ def translate(exc: Exception) -> Exception:
     if type(exc).__module__.startswith("httpx"):
         return LoseItMcpError(_UNREACHABLE.format(detail=exc))
 
-    # Decoding failures from the GWT parser arrive as plain structural errors.
+    # Decoding failures arrive as plain structural errors.
     if isinstance(exc, KeyError | IndexError | TypeError | AttributeError):
         return LoseItMcpError(
             _UPSTREAM_CHANGED.format(detail=f"{type(exc).__name__}: {exc}")

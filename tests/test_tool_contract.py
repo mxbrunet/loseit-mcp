@@ -34,7 +34,7 @@ def stubbed_search(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         LoseItService,
         "search_food",
-        lambda self, q, limit=10, detail=True: [
+        lambda self, q, limit=10: [
             {
                 "food_id": "a" * 32,
                 "name": "Test Food",

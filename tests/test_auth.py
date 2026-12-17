@@ -169,3 +169,69 @@ class TestResolveSession:
         )
         resolve_session(settings, force_login=True)
         assert settings.session_file.exists()
+
+
+class TestMobileLogin:
+    """`login` against the iOS app's endpoint, with the transport mocked."""
+
+    def _login(self, monkeypatch, handler):  # type: ignore[no-untyped-def]
+        import httpx
+
+        from loseit_mcp import auth
+
+        seen: list[httpx.Request] = []
+        real_client = httpx.Client
+
+        def client(**kwargs):  # type: ignore[no-untyped-def]
+            def record(request: httpx.Request) -> httpx.Response:
+                seen.append(request)
+                return handler(request)
+
+            return real_client(transport=httpx.MockTransport(record))
+
+        monkeypatch.setattr(auth.httpx, "Client", client)
+        return auth, seen
+
+    def test_the_token_comes_from_the_body(self, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        import httpx
+
+        from tests.conftest import make_jwt
+
+        token = make_jwt(sub="42")
+        auth, seen = self._login(
+            monkeypatch,
+            lambda r: httpx.Response(
+                200, json={"access_token": token, "user_id": 42, "username": "a@example.com"}
+            ),
+        )
+        session = auth.login("a@example.com", "pw", hours_from_gmt=-5)
+        assert (session.token, session.user_id) == (token, "42")
+        (req,) = seen
+        assert str(req.url) == "https://sync.loseit.com/account/login"
+        assert req.headers["x-loseit-device-type"] == "iPhone"
+        assert req.headers["x-loseit-hoursfromgmt"] == "-5"
+        assert b"grant_type=password" in req.content
+
+    def test_a_rejection_is_invalid_credentials(self, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        import httpx
+
+        auth, _ = self._login(monkeypatch, lambda r: httpx.Response(404, json={"error": "invalid_grant"}))
+        with pytest.raises(auth.InvalidCredentialsError):
+            auth.login("a@example.com", "wrong")
+
+    def test_rate_limiting_is_not_called_a_bad_password(self, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """Lose It throttles logins per address; telling the user their
+        password is wrong would send them to change a password that is fine."""
+        import httpx
+
+        auth, _ = self._login(monkeypatch, lambda r: httpx.Response(429, text="Error 1015"))
+        with pytest.raises(auth.UpstreamUnavailableError, match="rate limiting") as caught:
+            auth.login("a@example.com", "pw")
+        assert not isinstance(caught.value, auth.InvalidCredentialsError)
+
+    def test_a_body_without_a_token_is_an_upstream_fault(self, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        import httpx
+
+        auth, _ = self._login(monkeypatch, lambda r: httpx.Response(200, json={"user_id": 1}))
+        with pytest.raises(auth.UpstreamUnavailableError, match="no access token"):
+            auth.login("a@example.com", "pw")

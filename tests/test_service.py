@@ -1,198 +1,408 @@
-"""Service layer: serialization, portions, dates, nutrients, and auth retry."""
+"""Service layer: operations end to end against a fake gateway.
+
+The fake decodes every bundle it is sent, so these assert on what would have
+gone over the wire, not on which internal function was called.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import date, timedelta
 from typing import Any
 
+import httpx
 import pytest
-from lose_it.core._http import LoseItAuthError, LoseItError
 
+from loseit_mcp import service as service_module
+from loseit_mcp import wire
+from loseit_mcp.auth import Session
+from loseit_mcp.config import Settings
+from loseit_mcp.gateway import LoseItAuthError, LoseItError
 from loseit_mcp.service import (
-    _NUTRIENT_ORDINALS,
-    _SENDABLE_ORDINALS,
+    FOOD_CACHE,
+    SNAPSHOT_CACHE,
     LoseItService,
-    _display_portion,
-    _entry_to_dict,
-    _is_auth_failure,
     _parse_date,
-    _to_dict,
-    _unescape,
     account_today,
+    parse_meal,
 )
+from loseit_mcp.snapshot import day_number
+from tests.conftest import make_jwt
+from tests.fakes import FakeGateway, catalog_food, make_snapshot, search_response, uid
+
+DAY = date(2026, 12, 16)
+YOGURT = uid(1).hex()
 
 
-class TestAuthFailureClassification:
-    """Regression: Lose It reports auth failures as HTTP 200 GWT envelopes,
-    which the SDK surfaces as a plain LoseItError. Matching only on
-    LoseItAuthError meant transparent re-auth never fired."""
+@pytest.fixture(autouse=True)
+def _clean_caches() -> Iterator[None]:
+    FOOD_CACHE.clear()
+    SNAPSHOT_CACHE.clear()
+    yield
+    FOOD_CACHE.clear()
+    SNAPSHOT_CACHE.clear()
 
-    def test_gwt_authentication_exception_is_an_auth_failure(self) -> None:
-        exc = LoseItError(
-            "GWT error: com.loseit.core.client.service."
-            "UserAuthenticationFailedException/2362299878"
+
+def _snapshot() -> bytes:
+    return make_snapshot(
+        entries=[
+            {
+                "uid": uid(10),
+                "food_uid": uid(2),
+                "day": DAY,
+                "meal": 0,
+                "nutrients": {"Calories": 300.0, "Protein": 20.0},
+            },
+        ],
+        foods=[
+            {
+                "uid": uid(2),
+                "name": "Toast",
+                "measure_id": 30,
+                "quantity": 2.0,
+                "base_units": 2.0,
+                "usages": 4,
+                "nutrients": {"Calories": 300.0, "Protein": 20.0},
+            },
+        ],
+        days=[{"day": DAY, "food": 300.0, "budget": 1900.0}],
+        weights=[(DAY - timedelta(days=3), 181.0, 0), (DAY, 180.0, 0)],
+    )
+
+
+def _search() -> bytes:
+    return search_response(
+        catalog_food(
+            uid(1),
+            "Greek Yogurt",
+            brand="Fage",
+            category="Yogurt",
+            nutrients={"energy": 100.0, "protein": 18.0, "carbohydrate": 7.0, "fat": 0.0},
+            servings=[(8, 170.0)],
         )
-        assert _is_auth_failure(exc)
-
-    def test_transport_401_is_an_auth_failure(self) -> None:
-        assert _is_auth_failure(LoseItAuthError("HTTP 401"))
-
-    def test_unrelated_gwt_error_is_not(self) -> None:
-        assert not _is_auth_failure(LoseItError("GWT error: SomeOtherProblem"))
-
-    def test_unrelated_exception_is_not(self) -> None:
-        assert not _is_auth_failure(ValueError("nope"))
+    )
 
 
-class TestRetrying:
-    def test_retries_once_after_reauthenticating(self, settings: Any) -> None:
-        svc = LoseItService(settings)
-        calls: list[int] = []
-        svc._reauthenticate = lambda seen_generation=None: calls.append(1)  # type: ignore[method-assign]
+class Harness:
+    def __init__(self, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.gateways: list[FakeGateway] = []
+        self.logins = 0
+        self.snapshot = _snapshot()
+        self.search = _search()
 
-        attempts = {"n": 0}
+        def resolve(_settings: Settings, *, force_login: bool = False) -> Session:
+            if force_login:
+                self.logins += 1
+            return Session(
+                token=make_jwt(sub="10313492") + str(self.logins),
+                user_id="10313492",
+                user_name="Tester",
+                email="user@example.com",
+            )
 
-        def flaky() -> str:
-            attempts["n"] += 1
-            if attempts["n"] == 1:
-                raise LoseItError("GWT error: UserAuthenticationFailedException/1")
-            return "ok"
+        monkeypatch.setattr(service_module, "resolve_session", resolve)
 
-        assert svc._retrying(flaky) == "ok"
-        assert calls == [1], "should re-authenticate exactly once"
+        def build(svc: LoseItService, session: Session) -> FakeGateway:
+            gw = FakeGateway(
+                snapshot_bytes=self.snapshot,
+                search_bytes=self.search,
+                token=session.token,
+                user_id=int(session.user_id),
+            )
+            self.gateways.append(gw)
+            return gw
 
-    def test_does_not_retry_non_auth_errors(self, settings: Any) -> None:
-        svc = LoseItService(settings)
-        calls: list[int] = []
-        svc._reauthenticate = lambda seen_generation=None: calls.append(1)  # type: ignore[method-assign]
+        monkeypatch.setattr(LoseItService, "_build_client", build)
+        self.svc = LoseItService(settings)
 
-        with pytest.raises(LoseItError):
-            svc._retrying(lambda: (_ for _ in ()).throw(LoseItError("GWT error: Boom")))
-        assert calls == [], "must not re-authenticate on unrelated failures"
+    @property
+    def gw(self) -> FakeGateway:
+        return self.gateways[-1]
 
-    def test_reauth_failure_clears_stale_session(
-        self, settings: Any, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Regression: a failed re-login left the rejected session in place."""
-        from loseit_mcp import service as S
-
-        svc = LoseItService(settings)
-        svc._session = object()  # type: ignore[assignment]
-        monkeypatch.setattr(
-            S, "resolve_session", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no"))
-        )
-        with pytest.raises(RuntimeError):
-            svc._reauthenticate()
-        assert svc._session is None
+    def sent(self) -> list[Any]:
+        return [b for g in self.gateways for b in g.sent]
 
 
-class TestDates:
-    """Regression: relative dates resolved against the host clock, so a server
-    in another timezone logged food to the wrong day near midnight."""
+@pytest.fixture
+def h(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> Harness:
+    return Harness(settings, monkeypatch)
 
-    def test_today_uses_account_offset(self) -> None:
-        # A far-eastern offset can legitimately be a day ahead of UTC.
-        ahead = account_today(14)
-        behind = account_today(-12)
-        assert (ahead - behind).days in (0, 1)
 
-    def test_yesterday_is_relative_to_account_today(self) -> None:
-        assert _parse_date("yesterday", -7) == account_today(-7) - timedelta(days=1)
+class TestSearchAndDescribe:
+    def test_hits_carry_nutrition(self, h: Harness) -> None:
+        (hit,) = h.svc.search_food("yogurt", limit=5)
+        assert hit["food_id"] == YOGURT
+        assert hit["nutrition_available"] is True
+        assert hit["nutrients_per_serving"]["calories"] == 100.0
+        assert hit["primary_serving"]["native_qty_per_serving"] == 170.0
+        assert h.gw.calls == ["search:yogurt:5"], "one request, no per-hit lookups"
 
-    def test_iso_dates_pass_through(self) -> None:
-        assert _parse_date("2026-07-25", -7) == date(2026, 7, 25)
+    def test_the_limit_is_bounded(self, h: Harness) -> None:
+        h.svc.search_food("yogurt", limit=10_000)
+        assert h.gw.calls == ["search:yogurt:50"]
 
-    @pytest.mark.parametrize("bad", ["25-07-2026", "tomorrow", "2026-13-01", "garbage"])
-    def test_invalid_dates_raise(self, bad: str) -> None:
+    def test_an_empty_query_is_refused(self, h: Harness) -> None:
         with pytest.raises(ValueError):
-            _parse_date(bad, -7)
+            h.svc.search_food("  ")
 
-    def test_none_and_date_pass_through(self) -> None:
-        assert _parse_date(None, -7) is None
-        assert _parse_date(date(2026, 1, 1), -7) == date(2026, 1, 1)
+    def test_a_searched_food_can_be_described_without_a_download(self, h: Harness) -> None:
+        h.svc.search_food("yogurt")
+        assert h.svc.describe_food(YOGURT)["name"] == "Greek Yogurt"
+        assert "snapshot" not in h.gw.calls
+
+    def test_a_library_food_is_described_from_the_snapshot(self, h: Harness) -> None:
+        detail = h.svc.describe_food(uid(2).hex())
+        assert detail["name"] == "Toast"
+        assert detail["source"] == "library"
+        assert detail["nutrients_per_serving"]["calories"] == 150.0
+
+    def test_an_unknown_food_says_to_search_again(self, h: Harness) -> None:
+        with pytest.raises(ValueError, match="run search_food again"):
+            h.svc.describe_food(uid(99).hex())
+
+    def test_a_malformed_id_is_refused_before_any_request(self, h: Harness) -> None:
+        with pytest.raises(ValueError, match="32-character"):
+            h.svc.describe_food("not-an-id")
+        assert not h.gateways
 
 
-class TestNutrients:
-    """Regression: saturated_fat_g was reported as logged but silently dropped
-    by the SDK's payload builder."""
+class TestDiary:
+    def test_entries_and_totals(self, h: Harness) -> None:
+        day = h.svc.get_diary(DAY.isoformat())
+        assert day["entry_count"] == 1
+        assert day["total_calories"] == 300.0
+        assert day["calorie_budget"] == 1900.0
+        assert day["calories_remaining"] == 1600.0
+        assert day["entries"][0]["entry_id"] == uid(10).hex()
 
-    def test_saturated_fat_is_known_to_be_unsendable(self) -> None:
-        assert _NUTRIENT_ORDINALS["saturated_fat_g"] not in _SENDABLE_ORDINALS
+    def test_an_empty_day(self, h: Harness) -> None:
+        day = h.svc.get_diary("2026-01-01")
+        assert day["entry_count"] == 0 and day["entries"] == []
 
-    def test_other_macros_are_sendable(self) -> None:
-        for name in ("calories", "protein_g", "carb_g", "total_fat_g", "fiber_g", "sodium_mg"):
-            assert _NUTRIENT_ORDINALS[name] in _SENDABLE_ORDINALS, name
+    def test_back_to_back_reads_download_once(self, h: Harness) -> None:
+        h.svc.get_diary(DAY.isoformat())
+        h.svc.get_weight_history(end=DAY.isoformat())
+        assert h.gw.calls.count("snapshot") == 1
 
-    def test_dry_run_reports_dropped_nutrients(self, settings: Any) -> None:
-        svc = LoseItService(settings)
-        result = svc.log_custom_food(
-            "Test", calories=500, fat_g=20, saturated_fat_g=9, protein_g=30, dry_run=True
-        )
-        assert result["ignored_nutrients"] == ["saturated_fat_g"]
-        assert "saturated_fat_g" not in result["nutrients"]
-        assert result["nutrients"]["protein_g"] == 30
-        assert "warning" in result
 
-    def test_no_warning_when_everything_is_sendable(self, settings: Any) -> None:
-        svc = LoseItService(settings)
-        result = svc.log_custom_food("Test", calories=100, protein_g=5, dry_run=True)
-        assert "ignored_nutrients" not in result
-        assert "warning" not in result
+class TestLogFood:
+    def test_dry_run_sends_nothing(self, h: Harness) -> None:
+        h.svc.search_food("yogurt")
+        result = h.svc.log_food(YOGURT, meal="lunch", serving_amount=85, serving_unit="g",
+                                when=DAY.isoformat(), dry_run=True)
+        assert result["dry_run"] is True
+        assert (result["amount"], result["unit"], result["servings"]) == (85, "Grams", 0.5)
+        assert result["calories"] == 50.0
+        assert not h.sent()
 
-    def test_servings_scale_reported_values(self, settings: Any) -> None:
-        svc = LoseItService(settings)
-        result = svc.log_custom_food("Test", calories=100, protein_g=10, servings=2.5, dry_run=True)
-        assert result["calories"] == 250
-        assert result["nutrients"]["protein_g"] == 25
+    def test_a_log_is_sent_and_confirmed(self, h: Harness) -> None:
+        h.svc.search_food("yogurt")
+        result = h.svc.log_food(YOGURT, meal="dinner", servings=2, when=DAY.isoformat())
+        (bundle,) = h.sent()
+        (entry,) = bundle.records(7)
+        ctx = wire.sub(entry, 2)
+        assert wire.first(ctx, 2) == day_number(DAY)
+        assert wire.first(ctx, 3) == 2
+        assert wire.first(ctx, 5).hex() == result["entry_id"]
+        (daily,) = bundle.records(12)
+        assert wire.first(daily, 3) == 500.0, "300 already eaten + 200"
+        assert result["food"] == {"food_id": YOGURT, "name": "Greek Yogurt", "brand": "Fage"}
+
+    def test_a_write_reads_a_fresh_snapshot(self, h: Harness) -> None:
+        """A banner total computed from a cached copy would overwrite a change
+        another device made in the meantime."""
+        h.svc.get_diary(DAY.isoformat())
+        h.svc.search_food("yogurt")
+        h.svc.log_food(YOGURT, when=DAY.isoformat())
+        assert h.gw.calls.count("snapshot") == 2
+
+    def test_a_write_invalidates_the_cached_snapshot(self, h: Harness) -> None:
+        h.svc.search_food("yogurt")
+        h.svc.log_food(YOGURT, when=DAY.isoformat())
+        h.svc.get_diary(DAY.isoformat())
+        assert h.gw.calls.count("snapshot") == 2
+
+    def test_a_library_food_keeps_its_usage_count(self, h: Harness) -> None:
+        h.svc.log_food(uid(2).hex(), meal="breakfast", servings=1, when=DAY.isoformat())
+        (library,) = h.sent()[0].records(2)
+        assert wire.first(library, 6) == 5, "4 earlier uses + this one"
+
+    def test_an_unacknowledged_write_is_reported(self, h: Harness) -> None:
+        h.svc.search_food("yogurt")
+        h.gw.ack = False
+        with pytest.raises(LoseItError, match="did not confirm"):
+            h.svc.log_food(YOGURT, when=DAY.isoformat())
+
+    def test_meals(self, h: Harness) -> None:
+        assert [parse_meal(m) for m in ("Breakfast", "lunch", "supper", "snack")] == [0, 1, 2, 3]
+        with pytest.raises(ValueError):
+            parse_meal("brunch")
 
 
 class TestPortionValidation:
-    """Regression: a lone serving_unit was ignored, and combining servings with
-    an amount silently discarded the servings value."""
-
-    def test_amount_without_unit_raises(self, settings: Any) -> None:
-        svc = LoseItService(settings)
+    def test_amount_without_unit_raises(self, h: Harness) -> None:
         with pytest.raises(ValueError, match="together"):
-            svc.log_food("a" * 32, serving_amount=120, dry_run=True)
+            h.svc.log_food(YOGURT, serving_amount=100, dry_run=True)
 
-    def test_unit_without_amount_raises(self, settings: Any) -> None:
-        svc = LoseItService(settings)
+    def test_unit_without_amount_raises(self, h: Harness) -> None:
         with pytest.raises(ValueError, match="together"):
-            svc.log_food("a" * 32, serving_unit="g", dry_run=True)
+            h.svc.log_food(YOGURT, serving_unit="g", dry_run=True)
 
-    def test_servings_combined_with_amount_raises(self, settings: Any) -> None:
-        svc = LoseItService(settings)
+    def test_servings_combined_with_amount_raises(self, h: Harness) -> None:
         with pytest.raises(ValueError, match="not both"):
-            svc.log_food("a" * 32, servings=2, serving_amount=120, serving_unit="g", dry_run=True)
+            h.svc.log_food(YOGURT, servings=1, serving_amount=100, serving_unit="g", dry_run=True)
 
 
-class TestSerialization:
-    def test_unescapes_gwt_unicode_sequences(self) -> None:
-        """Regression: food names arrived as 'Mike\\u0027s'."""
-        assert _unescape("Jersey Mike\\u0027s") == "Jersey Mike's"
-
-    def test_to_dict_unescapes_nested_strings(self) -> None:
-        assert _to_dict({"a": ["Mike\\u0027s"]}) == {"a": ["Mike's"]}
-
-    def test_to_dict_handles_primitives(self) -> None:
-        assert _to_dict(None) is None
-        assert _to_dict(3) == 3
-        assert _to_dict(True) is True
-
-    def test_grams_ordinal_is_scaled_to_a_real_gram_amount(self) -> None:
-        """Ordinal 8 stores nutrients per 100g, so servings=0.6 means 60 g."""
-        amount, unit = _display_portion(
-            {"servings": 0.6, "food_measure_ordinal": 8, "food_measure_unit": "grams"}
+class TestCustomFood:
+    def test_every_nutrient_is_recorded(self, h: Harness) -> None:
+        """saturated_fat_g used to be dropped by the GWT SDK's payload builder."""
+        result = h.svc.log_custom_food(
+            "Lasagna", 400, protein_g=25, saturated_fat_g=8, servings=1.5, dry_run=True
         )
-        assert (amount, unit) == (60.0, "g")
+        assert result["calories"] == 600.0
+        assert result["nutrients"]["saturated_fat_g"] == 12.0
+        assert "ignored_nutrients" not in result
 
-    def test_other_ordinals_keep_their_native_unit(self) -> None:
-        amount, unit = _display_portion(
-            {"servings": 2.0, "food_measure_ordinal": 27, "food_measure_unit": "serving"}
-        )
-        assert (amount, unit) == (2.0, "serving")
+    def test_it_becomes_a_new_library_food(self, h: Harness) -> None:
+        result = h.svc.log_custom_food("Lasagna", 400, brand="Mom", when=DAY.isoformat())
+        (bundle,) = h.sent()
+        (library,) = bundle.records(2)
+        ident = wire.sub(library, 2)
+        assert wire.text(ident, 2) == "Lasagna"
+        assert wire.text(ident, 5) == "Mom"
+        assert wire.first(ident, 8).hex() == result["food"]["food_id"]
+        assert FOOD_CACHE.get(result["food"]["food_id"]) is None, "user data stays out of the shared cache"
 
-    def test_entry_projection_tolerates_missing_calories(self) -> None:
-        entry = _entry_to_dict({"food_name": "X", "nutrients_by_label": {}})
-        assert entry["calories"] is None
-        assert entry["food_name"] == "X"
+    @pytest.mark.parametrize(("kwargs", "match"), [({"name": " "}, "name"), ({"servings": 0}, "servings"),
+                                                   ({"protein_g": -1}, "negative")])
+    def test_bad_input(self, h: Harness, kwargs: dict[str, Any], match: str) -> None:
+        args = {"name": "X", "calories": 100, **kwargs}
+        with pytest.raises(ValueError, match=match):
+            h.svc.log_custom_food(**args)
+
+
+class TestDelete:
+    def test_it_sends_a_tombstone(self, h: Harness) -> None:
+        result = h.svc.delete_entry(uid(10).hex(), when=DAY.isoformat())
+        assert result["deleted"]["food_name"] == "Toast"
+        (bundle,) = h.sent()
+        (tomb,) = bundle.records(7)
+        assert wire.first(wire.sub(tomb, 2), 6) == 1
+        (daily,) = bundle.records(12)
+        assert wire.first(daily, 3) == 0.0
+
+    def test_the_wrong_day_is_refused(self, h: Harness) -> None:
+        with pytest.raises(ValueError, match="No entry"):
+            h.svc.delete_entry(uid(10).hex(), when="2026-12-15")
+        assert not h.sent()
+
+    def test_a_malformed_id_is_refused(self, h: Harness) -> None:
+        with pytest.raises(ValueError, match="entry_id"):
+            h.svc.delete_entry("abc")
+
+
+class TestWeight:
+    def test_history(self, h: Harness) -> None:
+        hist = h.svc.get_weight_history(end=DAY.isoformat(), days=7)
+        assert hist["count"] == 2
+        assert (hist["latest"], hist["change"]) == (180.0, -1.0)
+
+    def test_history_span_is_bounded(self, h: Harness) -> None:
+        with pytest.raises(ValueError, match="maximum"):
+            h.svc.get_weight_history(start="1990-01-01", end=DAY.isoformat())
+
+    def test_log(self, h: Harness) -> None:
+        h.svc.log_weight(179.5, when=DAY.isoformat())
+        (w,) = h.sent()[0].records(6)
+        assert (wire.first(w, 1), wire.first(w, 2)) == (day_number(DAY), 179.5)
+
+    def test_dry_run_and_validation(self, h: Harness) -> None:
+        assert h.svc.log_weight(179.5, dry_run=True)["dry_run"] is True
+        with pytest.raises(ValueError):
+            h.svc.log_weight(0)
+        assert not h.sent()
+
+
+class TestSnapshotCacheIsolation:
+    def test_it_is_keyed_by_token_not_user_id(self) -> None:
+        """The user id is an unverified JWT claim. A forged token naming
+        someone else's id must not be served their cached diary."""
+        SNAPSHOT_CACHE.put("real-token", 1, b"diary")
+        assert SNAPSHOT_CACHE.get("real-token") == b"diary"
+        assert SNAPSHOT_CACHE.get("forged-token") is None
+
+    def test_invalidation_covers_every_token_of_the_account(self) -> None:
+        SNAPSHOT_CACHE.put("a", 1, b"x")
+        SNAPSHOT_CACHE.put("b", 1, b"y")
+        SNAPSHOT_CACHE.put("c", 2, b"z")
+        SNAPSHOT_CACHE.invalidate(1)
+        assert SNAPSHOT_CACHE.get("a") is None and SNAPSHOT_CACHE.get("b") is None
+        assert SNAPSHOT_CACHE.get("c") == b"z"
+
+
+class TestRetrying:
+    def test_a_read_reauthenticates_once(self, h: Harness) -> None:
+        h.svc.client.fail_with.append(LoseItAuthError("HTTP 401", status=401))
+        assert h.svc.get_diary(DAY.isoformat())["entry_count"] == 1
+        assert h.logins == 1
+
+    def test_a_read_retries_a_transient_fault(
+        self, h: Harness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(service_module.time, "sleep", lambda _s: None)
+        h.svc.client.fail_with += [httpx.ReadTimeout("slow"), LoseItError("HTTP 503", status=503)]
+        assert h.svc.search_food("yogurt")
+        assert h.gw.calls.count("search:yogurt:15") == 3
+
+    def test_a_rate_limit_is_not_retried(self, h: Harness) -> None:
+        h.svc.client.fail_with.append(LoseItError("HTTP 429", status=429))
+        with pytest.raises(LoseItError):
+            h.svc.search_food("yogurt")
+        assert h.gw.calls == ["search:yogurt:15"]
+
+    def test_a_write_is_attempted_once_on_a_transient_failure(self, h: Harness) -> None:
+        """A write that seemed to fail may have landed; a retry could log twice."""
+        h.svc.search_food("yogurt")
+        gw = h.svc.client
+
+        def failing(body: bytes) -> bytes:
+            gw.calls.append("post")
+            raise LoseItError("HTTP 503", status=503)
+
+        gw.post_bundle = failing  # type: ignore[method-assign]
+        with pytest.raises(LoseItError):
+            h.svc.log_food(YOGURT, when=DAY.isoformat())
+        assert gw.calls.count("post") == 1
+
+    def test_a_write_reauthenticates_once(self, h: Harness) -> None:
+        h.svc.search_food("yogurt")
+        h.svc.client.ack = True
+        first = h.svc.client
+
+        def expired(body: bytes) -> bytes:
+            raise LoseItAuthError("HTTP 401", status=401)
+
+        first.post_bundle = expired  # type: ignore[method-assign]
+        h.svc.log_food(YOGURT, when=DAY.isoformat())
+        assert h.logins == 1
+        assert len(h.gateways[-1].sent) == 1, "sent once, on the fresh session"
+
+
+class TestDates:
+    def test_today_uses_account_offset(self) -> None:
+        assert _parse_date("today", -7) == account_today(-7)
+
+    def test_yesterday_is_relative_to_account_today(self) -> None:
+        assert _parse_date("yesterday", 9) == account_today(9) - timedelta(days=1)
+
+    def test_iso_dates_pass_through(self) -> None:
+        assert _parse_date("2026-07-04") == date(2026, 7, 4)
+
+    @pytest.mark.parametrize("bad", ["07/04/2026", "tomorrow", "2026-13-01"])
+    def test_invalid_dates_raise(self, bad: str) -> None:
+        with pytest.raises(ValueError):
+            _parse_date(bad)
+
+    def test_none_and_date_pass_through(self) -> None:
+        assert _parse_date(None) is None
+        assert _parse_date(date(2026, 1, 2)) == date(2026, 1, 2)

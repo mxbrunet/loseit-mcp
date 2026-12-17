@@ -1,13 +1,16 @@
 """Authentication against Lose It!.
 
-The GWT-RPC endpoint at ``www.loseit.com/web/service`` authenticates with a
-``liauth`` JWT sent as a cookie. The upstream ``lose_it`` SDK expects you to
-supply that JWT yourself; this module obtains it programmatically by posting
-your credentials to the mobile API's login endpoint:
+The mobile sync gateway authenticates with a bearer JWT. This module obtains
+one the way the iOS app does:
 
-``POST https://api.loseit.com/account/login`` with a form body of
-``username`` / ``password`` / ``grant_type=password``. The response sets the
-session cookies and returns the numeric ``user_id``.
+``POST https://sync.loseit.com/account/login`` with a form body of
+``username`` / ``password`` / ``grant_type=password`` and the app's headers.
+The JSON response carries ``access_token`` (a 14-day JWT) and the numeric
+``user_id``. Unlike the retired web login form, there is no reCAPTCHA.
+
+Lose It rate-limits this endpoint per source address — a handful of logins
+in a few minutes is enough for an HTTP 429 — which is why sessions are cached
+and why one request never logs in more than once.
 
 Tokens are cached on disk (mode ``0600``) so we don't re-authenticate on every
 start, and are refreshed automatically once the JWT's ``exp`` claim passes.
@@ -30,7 +33,8 @@ from typing import Any
 
 import httpx
 
-from .config import LOGIN_URL, ConfigError, Settings
+from .config import ConfigError, Settings
+from .gateway import LOGIN_URL, app_headers, device_id_for
 
 
 class AuthError(RuntimeError):
@@ -199,14 +203,21 @@ def save_session(session: Session, path: Path) -> None:
     _write_private(path, json.dumps(session.to_dict(), indent=2))
 
 
-def login(email: str, password: str, *, timeout: float = 30.0) -> Session:
-    """Exchange credentials for a ``liauth`` JWT.
+def login(
+    email: str,
+    password: str,
+    *,
+    timeout: float = 30.0,
+    hours_from_gmt: int | None = None,
+) -> Session:
+    """Exchange credentials for a bearer JWT.
 
     Raises :class:`AuthError` if the credentials are rejected or the response
     doesn't carry the expected cookie.
     """
     body = {"username": email, "password": password, "grant_type": "password"}
     headers = {
+        **app_headers(device_id_for(email), hours_from_gmt),
         "content-type": "application/x-www-form-urlencoded",
         "accept": "application/json",
     }
@@ -238,22 +249,19 @@ def login(email: str, password: str, *, timeout: float = 30.0) -> Session:
             f"{f', {oauth_error}' if oauth_error else ''}). "
             "Check the email and password."
         )
+    if resp.status_code == 429:
+        raise UpstreamUnavailableError(
+            "Lose It is rate limiting logins from this server's address (HTTP 429). "
+            "This clears on its own; retrying now prolongs it."
+        )
     if resp.status_code != 200:
         raise UpstreamUnavailableError(f"Login failed: HTTP {resp.status_code}: {resp.text[:300]}")
 
-    token = resp.cookies.get("liauth") or resp.cookies.get("fn_auth")
-    # Some builds return the JWT in the body rather than as a cookie.
-    if not token:
-        for key in ("access_token", "token", "liauth", "jwt"):
-            candidate = payload.get(key)
-            if isinstance(candidate, str) and candidate:
-                token = candidate
-                break
-
-    if not token:
+    token = payload.get("access_token")
+    if not isinstance(token, str) or not token:
         raise UpstreamUnavailableError(
-            "Login succeeded but no 'liauth' token was returned. "
-            f"Cookies: {sorted(resp.cookies.keys())}; body keys: {sorted(payload)}"
+            "Login succeeded but no access token was returned "
+            f"(body keys: {sorted(payload)})."
         )
 
     claims = decode_jwt_payload(token) or {}
@@ -316,7 +324,11 @@ def resolve_session(settings: Settings, *, force_login: bool = False) -> Session
             "A fresh login is required but no email/password is configured."
         )
 
-    session = login(settings.email, settings.password)  # type: ignore[arg-type]
+    session = login(
+        settings.email,  # type: ignore[arg-type]
+        settings.password,  # type: ignore[arg-type]
+        hours_from_gmt=settings.hours_from_gmt,
+    )
     session = _apply_overrides(session, settings)
     if settings.persist_session:
         save_session(session, settings.session_file)

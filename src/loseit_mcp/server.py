@@ -234,7 +234,7 @@ def build_server(
     @mcp.tool(
         description=(
             "Get full nutrition detail and serving information for one food, "
-            "identified by the `food_id` returned from search_food."
+            "identified by a `food_id` from search_food or get_diary."
         )
     )
     def describe_food(
@@ -313,8 +313,8 @@ def build_server(
             "Log a food by its exact nutrition values, without needing a match in "
             "the food database. Use this for restaurant meals, homemade dishes, or "
             "anything where you know the calories and macros but search_food has no "
-            "good match. Values are per serving. Note: saturated_fat_g cannot "
-            "currently be recorded and is reported back under `ignored_nutrients`."
+            "good match. Values are per serving. The food joins the account's "
+            "library, so its `food_id` can be logged again later."
         )
     )
     def log_custom_food(
@@ -370,7 +370,7 @@ def build_server(
     @mcp.tool(
         description=(
             "Delete a diary entry. Get the `entry_id` from get_diary for the same "
-            "day. A recoverable copy is written to local trash before deleting."
+            "day. The day's calorie total is adjusted to match."
         )
     )
     def delete_entry(
@@ -455,15 +455,22 @@ def build_server(
                     "email": identity.get("email"),
                     "hours_from_gmt": identity.get("hours_from_gmt"),
                 }
+                # Two probes, because they fail independently: the catalog
+                # uses the app's static key, while the sync gateway is what
+                # proves this account's token works and is what every diary
+                # read and write goes through.
                 try:
-                    # detail=False: this is a reachability probe, and enriching
-                    # would make a nutrition failure look like Lose It being
-                    # down when the search itself succeeded.
-                    svc.search_food("water", limit=1, detail=False)
+                    svc.check_sync()
                     status["loseit_reachable"] = True
                 except Exception as exc:  # noqa: BLE001 - reported, not raised
                     status["loseit_reachable"] = False
                     status["loseit_error"] = str(translate(exc))[:400]
+                try:
+                    svc.search_food("water", limit=1)
+                    status["food_search_reachable"] = True
+                except Exception as exc:  # noqa: BLE001 - reported, not raised
+                    status["food_search_reachable"] = False
+                    status["food_search_error"] = str(translate(exc))[:400]
         except Exception as exc:  # noqa: BLE001 - reported, not raised
             status["authenticated"] = False
             status["auth_error"] = str(translate(exc))[:400]
