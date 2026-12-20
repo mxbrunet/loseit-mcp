@@ -14,6 +14,8 @@ started from, and both matter for how an entry reads back in the app:
   ``2=0.33, 3=33``), not the same number twice.
 - ``FoodIdentifier`` field 5 carries the brand (the app's ``ProductName``);
   fields 6 and 7 carry the category, which picks the app's food icon.
+  Field 4 is the app's ``ProductType`` and must be 0: a catalog food's
+  curation level there gets the bundle an HTTP 500.
 
 Unknown nutrients are -1 in the fixed fields and left out of the nutrient
 map entirely: the server refuses a -1 inside the map.
@@ -65,11 +67,10 @@ class Identity:
     name: str
     brand: str = ""
     category: str = ""
-    curation: int = 0
 
     @classmethod
     def of(cls, food: Food) -> Identity:
-        return cls(food.uid, food.name, food.brand, food.category or "Food", food.curation)
+        return cls(food.uid, food.name, food.brand, food.category or "Food")
 
     @classmethod
     def of_entry(cls, entry: Entry) -> Identity:
@@ -82,7 +83,10 @@ def food_identifier(ident: Identity) -> Msg:
         .int(1, UNSET)
         .str(2, ident.name)
         .int(3, UNSET)
-        .int(4, ident.curation if 0 <= ident.curation < 16 else 0)
+        # The app's ProductType, 0 on every record it writes. Not the catalog
+        # food's curation level: sending that (10 for many catalog foods) makes
+        # the gateway fail the whole bundle with HTTP 500.
+        .int(4, 0)
         .str(5, ident.brand)
         .str(6, ident.category or "Food")
         .str(7, ident.category or "Food")

@@ -7,6 +7,7 @@ the two places where those differ.
 
 from __future__ import annotations
 
+import dataclasses
 from datetime import date
 
 import pytest
@@ -338,6 +339,27 @@ class TestRecords:
         assert wire.text(ident, 5) == "Fage", "field 5 is the brand"
         assert wire.text(ident, 6) == "Yogurt"
         assert wire.first(ident, 8) == food.uid
+
+    def test_product_type_is_zero_whatever_the_curation(self) -> None:
+        """A catalog curation level in field 4 gets the bundle an HTTP 500."""
+        food = dataclasses.replace(_yogurt(), curation=10)
+        portion = portion_for(food, servings=1)
+        plan = records.plan_log(
+            user_id=42,
+            entry_uid=uid(77),
+            day=DAY,
+            meal=1,
+            order=0,
+            food=food,
+            portion=portion,
+            totals=scaled(food.nutrients, portion.base_units),
+            day_totals=None,
+        )
+        sent = decode_bundle(plan.body)
+        (entry,) = sent.records(7)
+        (library,) = sent.records(2)
+        assert wire.first(wire.sub(entry, 3), 4) == 0
+        assert wire.first(wire.sub(library, 2), 4) == 0
 
     def test_serving_size_carries_base_units_then_quantity(self) -> None:
         plan, _ = self._log()
