@@ -313,10 +313,40 @@ def acknowledged(response: bytes) -> set[int]:
     return {int(v) for v in top.get(1, []) if isinstance(v, int)}
 
 
+def _printable(raw: bytes, limit: int = 160) -> str:
+    text = raw[:limit].decode("utf-8", "replace")
+    return "".join(ch if ch.isprintable() else "." for ch in text)
+
+
+def describe_reply(response: bytes) -> str:
+    """A short, secret-free summary of a bundle reply, for error messages.
+
+    The gateway gives no reason when it declines a transaction, so when one
+    goes unacknowledged the reply's shape is the only evidence there is.
+    """
+    if not response:
+        return "empty reply"
+    try:
+        top = wire.parse(response)
+    except wire.WireError:
+        return f"{len(response)} bytes, not protobuf: {_printable(response)!r}"
+    parts = []
+    for field in sorted(top):
+        values = top[field]
+        shown = [
+            v if isinstance(v, (int, float)) else _printable(v, 80)
+            for v in values[:3]
+        ]
+        more = f" +{len(values) - 3}" if len(values) > 3 else ""
+        parts.append(f"{field}={shown}{more}")
+    return f"{len(response)} bytes, fields " + " ".join(parts)
+
+
 __all__ = [
     "Identity",
     "Plan",
     "acknowledged",
+    "describe_reply",
     "measure_label",
     "plan_delete",
     "plan_log",

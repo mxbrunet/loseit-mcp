@@ -486,7 +486,8 @@ class LoseItService:
             raise LoseItError(
                 "Lose It accepted the request but did not confirm applying it "
                 f"({len(missing)} of {len(plan.txn_ids)} transactions unacknowledged). "
-                "Check the diary before retrying, to avoid a duplicate."
+                "Check the diary before retrying, to avoid a duplicate. "
+                f"Gateway reply: {records.describe_reply(response)}."
             )
 
     # ── Operations ──────────────────────────────────────────────────────

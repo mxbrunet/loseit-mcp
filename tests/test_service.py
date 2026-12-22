@@ -230,7 +230,7 @@ class TestLogFood:
     def test_an_unacknowledged_write_is_reported(self, h: Harness) -> None:
         h.svc.search_food("yogurt")
         h.gw.ack = False
-        with pytest.raises(LoseItError, match="did not confirm"):
+        with pytest.raises(LoseItError, match="did not confirm.*Gateway reply"):
             h.svc.log_food(YOGURT, when=DAY.isoformat())
 
     def test_meals(self, h: Harness) -> None:

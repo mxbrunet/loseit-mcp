@@ -434,3 +434,10 @@ class TestRecords:
         reply = bytes(Msg().int(1, 5).int(1, 9).int(4, 1))
         assert records.acknowledged(reply) == {5, 9}
         assert records.acknowledged(b"\xff") == set()
+
+    def test_describe_reply(self) -> None:
+        reply = bytes(Msg().int(1, 5).int(4, 1).str(6, "conflict"))
+        expected = f"{len(reply)} bytes, fields 1=[5] 4=[1] 6=['conflict']"
+        assert records.describe_reply(reply) == expected
+        assert records.describe_reply(b"") == "empty reply"
+        assert "not protobuf: '<html>'" in records.describe_reply(b"<html>")
