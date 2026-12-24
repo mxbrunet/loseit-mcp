@@ -27,7 +27,7 @@ from typing import Any, Self, TypeVar
 
 import httpx
 
-from . import records
+from . import clock, records
 from .auth import Session, resolve_session
 from .config import Settings
 from .foods import (
@@ -471,11 +471,43 @@ class LoseItService:
 
         return Snapshot(self._reading(fetch, what="snapshot"))
 
+    def _post_bundle(self, body: bytes) -> bytes:
+        """Post a bundle, learning the gateway's clock from the reply."""
+        sent = clock.local_ms()
+        response = self.client.post_bundle(body)
+        server_ms = records.server_time(response)
+        if server_ms is not None:
+            before = clock.offset_ms()
+            offset = clock.observe(server_ms, sent, clock.local_ms())
+            if abs(offset - before) >= 2000:
+                logger.warning("gateway clock offset now %+d ms (was %+d)", offset, before)
+        return response
+
+    def _sync_clock(self) -> None:
+        """Measure the gateway's clock before building a write, unless recent.
+
+        A write's sync token must not be behind the gateway's clock, or it is
+        silently refused (see :mod:`.clock`). One small pull measures it.
+        """
+        if clock.is_fresh():
+            return
+
+        def probe() -> None:
+            client = self.client
+            self._post_bundle(records.pull(client.user_id, clock.local_ms() - 60_000))
+
+        try:
+            self._reading(probe, what="clock check")
+        except LoseItAuthError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the write itself will report
+            logger.warning("could not measure the gateway clock: %s", _brief(exc))
+
     def _send(self, plan: records.Plan) -> None:
         """Post a write and confirm the server applied every transaction."""
 
         def send() -> bytes:
-            return self.client.post_bundle(plan.body)
+            return self._post_bundle(plan.body)
 
         try:
             response = self._retrying(send)
@@ -483,10 +515,18 @@ class LoseItService:
             SNAPSHOT_CACHE.invalidate(self.client.user_id)
         missing = set(plan.txn_ids) - records.acknowledged(response)
         if missing:
+            hint = ""
+            if records.pushed_changes(response):
+                hint = (
+                    "The gateway sent back newer changes instead, which it does when "
+                    "the write's sync token is behind its clock: either another device "
+                    "changed the account at the same moment, or this host's clock "
+                    f"is off (measured offset {clock.offset_ms():+d} ms). "
+                )
             raise LoseItError(
                 "Lose It accepted the request but did not confirm applying it "
                 f"({len(missing)} of {len(plan.txn_ids)} transactions unacknowledged). "
-                "Check the diary before retrying, to avoid a duplicate. "
+                f"{hint}Check the diary before retrying, to avoid a duplicate. "
                 f"Gateway reply: {records.describe_reply(response)}."
             )
 
@@ -507,7 +547,7 @@ class LoseItService:
 
         def probe() -> None:
             client = self.client
-            client.post_bundle(records.pull(client.user_id, records.now_ms() - 60_000))
+            self._post_bundle(records.pull(client.user_id, clock.local_ms() - 60_000))
 
         self._reading(probe, what="check_sync")
 
@@ -634,6 +674,8 @@ class LoseItService:
         meal_id = parse_meal(meal)
         day = self._day(when)
 
+        if not dry_run:
+            self._sync_clock()
         snap = self._snapshot(fresh=not dry_run)
         try:
             food = self._resolve_food(food_id, snap)
@@ -749,6 +791,7 @@ class LoseItService:
         if dry_run:
             return result
 
+        self._sync_clock()
         snap = self._snapshot(fresh=True)
         try:
             entry_uid = uuid.uuid4().bytes
@@ -792,6 +835,7 @@ class LoseItService:
         }
         if dry_run:
             return result
+        self._sync_clock()
         self._send(records.plan_weight(user_id=self.client.user_id, day=day, weight=float(weight)))
         return result
 
@@ -857,6 +901,7 @@ class LoseItService:
         """
         uid = _entry_uid(entry_id)
         day = self._day(when)
+        self._sync_clock()
         snap = self._snapshot(fresh=True)
         try:
             entry = snap.entry(uid)

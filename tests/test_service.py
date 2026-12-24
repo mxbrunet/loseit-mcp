@@ -366,6 +366,8 @@ class TestRetrying:
         gw = h.svc.client
 
         def failing(body: bytes) -> bytes:
+            if not wire.parse(body).get(1):
+                return b""  # the clock check before the write
             gw.calls.append("post")
             raise LoseItError("HTTP 503", status=503)
 

@@ -140,6 +140,10 @@ this account's own app traffic. Things that bit us:
   `FoodServingSize` field 2 is base servings and field 3 the amount in the entry's unit;
   `FoodIdentifier` field 5 is the brand. Unknown nutrients are -1 in the fixed fields and
   must be left *out* of the nutrient map (the server refuses -1 there).
+- **A write whose sync token is behind the gateway's clock is silently refused**: HTTP 200,
+  no acks, and the newer changes sent back in field 3. A host clock running behind (the
+  hosted container, 2026-12-22/23) does exactly that, so tokens and record timestamps use
+  the gateway's clock as measured from reply field 5 (`clock.py`), never the host's.
 - Login is rate-limited per address after a handful of attempts (HTTP 429). When probing,
   log in once and reuse the token.
 

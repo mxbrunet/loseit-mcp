@@ -24,11 +24,10 @@ map entirely: the server refuses a -1 inside the map.
 from __future__ import annotations
 
 import os
-import time
 from dataclasses import dataclass
 from datetime import date
 
-from . import wire
+from . import clock, wire
 from .foods import MEASURES, NUTRIENTS, Food, Portion, measure_label
 from .snapshot import DayTotals, Entry, day_number
 from .wire import Msg
@@ -48,7 +47,8 @@ _TX_KIND = 16
 
 
 def now_ms() -> int:
-    return int(time.time() * 1000)
+    """Now on Lose It's clock (see :mod:`.clock`), not this host's."""
+    return clock.now_ms()
 
 
 def _txn_id() -> int:
@@ -209,7 +209,9 @@ def bundle(transactions: list[Msg], user_id: int) -> bytes:
     req = Msg()
     for tx in transactions:
         req.msg(1, tx)
-    # The app sends wall-clock milliseconds as the sync token.
+    # The app sends wall-clock milliseconds as the sync token. A token older
+    # than the account's latest change gets every transaction refused, so it
+    # must be on the server's clock: see :mod:`.clock`.
     req.int(2, now_ms() - 1000).int(4, user_id)
     return bytes(req)
 
@@ -313,6 +315,27 @@ def acknowledged(response: bytes) -> set[int]:
     return {int(v) for v in top.get(1, []) if isinstance(v, int)}
 
 
+def server_time(response: bytes) -> int | None:
+    """The gateway's clock when it answered (reply field 5), in milliseconds."""
+    try:
+        value = wire.first(wire.parse(response), 5)
+    except wire.WireError:
+        return None
+    return value if isinstance(value, int) and value > 0 else None
+
+
+def pushed_changes(response: bytes) -> bool:
+    """Whether the reply carries records changed after our sync token (field 3).
+
+    The gateway sends those instead of applying a write whose token is behind
+    its clock, so in a write reply this means "refused: you are out of date".
+    """
+    try:
+        return bool(wire.parse(response).get(3))
+    except wire.WireError:
+        return False
+
+
 def _printable(raw: bytes, limit: int = 160) -> str:
     text = raw[:limit].decode("utf-8", "replace")
     return "".join(ch if ch.isprintable() else "." for ch in text)
@@ -351,4 +374,6 @@ __all__ = [
     "plan_delete",
     "plan_log",
     "plan_weight",
+    "pushed_changes",
+    "server_time",
 ]

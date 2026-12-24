@@ -67,3 +67,13 @@ def settings(tmp_path: Path) -> Settings:
 def anyio_backend() -> str:
     """Run async tests on asyncio only; trio adds no coverage here."""
     return "asyncio"
+
+
+@pytest.fixture(autouse=True)
+def _reset_gateway_clock():
+    """The gateway clock offset is process-wide; no test may leak one."""
+    from loseit_mcp import clock
+
+    clock.reset()
+    yield
+    clock.reset()
